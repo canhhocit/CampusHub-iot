@@ -9,6 +9,11 @@
 #define SHARED_TRIG_PIN  16
 #define SHARED_SCK_PIN   5
 
+// IC 74HC595 dieu khien 4 LED bao trang thai (2 LED/ngan)
+#define HC595_DS_PIN     2
+#define HC595_SHCP_PIN   12
+#define HC595_STCP_PIN   0
+
 // Nguong cam bien Pha 2 (Kiem tra vat the)
 const float WEIGHT_THRESHOLD_KG = 0.05;  // >= 50g coi la co vat nang
 const float DIST_THRESHOLD_CM   = 20.0;  // <= 20cm coi la co vat chan sieu am
@@ -46,8 +51,8 @@ struct Compartment {
 Compartment compartments[2] = {
   // Ngan 1: Ban dau TRONG, san sang gui do voi ma 111111
   {1, false, "111111", "", 18, 34, 35, 17, Servo(), HX711()},
-  // Ngan 2: Ban dau CO DO, san sang nhan do voi PIN 654321
-  {2, true, "222222", "654321", 19, 2, 12, 4, Servo(), HX711()}
+  // Ngan 2: Ban dau CO DO, san sang nhan do voi PIN 654321 (sw2=VN/39, echo2=VP/36)
+  {2, true, "222222", "654321", 19, 39, 36, 4, Servo(), HX711()}
 };
 
 // ===================== TRANG THAI HE THONG =====================
@@ -69,6 +74,40 @@ String inputBuffer = "";
 int activeIdx = -1;
 bool doorWasOpened = false;
 unsigned long lastSensorRead = 0;
+unsigned long lastLedBlink = 0;
+bool blinkState = false;
+int errorLedIdx = -1;
+
+// ===================== DIEU KHIEN 4 LED QUA 74HC595 =====================
+// Bit 0: Ngan 1 Xanh | Bit 1: Ngan 1 Do | Bit 2: Ngan 2 Xanh | Bit 3: Ngan 2 Do
+void writeShiftRegister(byte pattern) {
+  digitalWrite(HC595_STCP_PIN, LOW);
+  shiftOut(HC595_DS_PIN, HC595_SHCP_PIN, MSBFIRST, pattern);
+  digitalWrite(HC595_STCP_PIN, HIGH);
+}
+
+void updateStatusLEDs() {
+  byte mask = 0;
+  for (int i = 0; i < 2; i++) {
+    int greenBit = i * 2;
+    int redBit = i * 2 + 1;
+
+    if (errorLedIdx == i) {
+      // Nhay LED Do khi co loi cam bien
+      if (blinkState) mask |= (1 << redBit);
+    } else if (currentState == STATE_DOOR_OPEN && activeIdx == i) {
+      // Nhay LED Xanh khi ngan dang mo chot cho thao tac
+      if (blinkState) mask |= (1 << greenBit);
+    } else if (compartments[i].occupied) {
+      // Ngan dang CO DO -> Sang LED Do
+      mask |= (1 << redBit);
+    } else {
+      // Ngan dang TRONG -> Sang LED Xanh
+      mask |= (1 << greenBit);
+    }
+  }
+  writeShiftRegister(mask);
+}
 
 // ===================== TIEN ICH AM THANH & LCD =====================
 void beep(int freq, int durationMs) {
@@ -261,8 +300,11 @@ void handleDoorOpenState(char key) {
           printLine(3, "LOI: Sieu am > 20cm!");
         }
         Serial.printf("[PHA 2 FAIL] Gui do that bai (W=%.2fkg, D=%.1fcm)\n", weightKg, distCm);
+        errorLedIdx = activeIdx;
+        for (int b = 0; b < 4; b++) { blinkState = !blinkState; updateStatusLEDs(); delay(200); }
+        errorLedIdx = -1;
         doorWasOpened = false; // Yeu cau mo lai cua de bo do vao
-        delay(1500);
+        delay(500);
       }
     } else if (currentMode == MODE_PICKUP) {
       if (!hasWeight && !hasDist) {
@@ -288,8 +330,11 @@ void handleDoorOpenState(char key) {
         beepError();
         printLine(3, "LOI: Hay lay het do!");
         Serial.printf("[PHA 2 FAIL] Con vat trong ngan (W=%.2fkg, D=%.1fcm)\n", weightKg, distCm);
+        errorLedIdx = activeIdx;
+        for (int b = 0; b < 4; b++) { blinkState = !blinkState; updateStatusLEDs(); delay(200); }
+        errorLedIdx = -1;
         doorWasOpened = false; // Yeu cau mo lai cua de lay do
-        delay(1500);
+        delay(500);
       }
     }
   } else {
@@ -305,6 +350,10 @@ void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(SHARED_TRIG_PIN, OUTPUT);
   digitalWrite(SHARED_TRIG_PIN, LOW);
+
+  pinMode(HC595_DS_PIN, OUTPUT);
+  pinMode(HC595_SHCP_PIN, OUTPUT);
+  pinMode(HC595_STCP_PIN, OUTPUT);
 
   lcd.init();
   lcd.backlight();
@@ -327,9 +376,17 @@ void setup() {
   Serial.println("Ngan 2 (CO DO) - PIN nhan do: 654321");
 
   showIdleScreen();
+  updateStatusLEDs();
 }
 
 void loop() {
+  unsigned long now = millis();
+  if (now - lastLedBlink >= 300) {
+    lastLedBlink = now;
+    blinkState = !blinkState;
+    updateStatusLEDs();
+  }
+
   char key = keypad.getKey();
 
   if (currentState == STATE_IDLE) {
