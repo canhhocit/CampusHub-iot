@@ -4,20 +4,22 @@
 #include <ESP32Servo.h>
 #include <HX711.h>
 
-// ===================== CAU HINH PHAN CUNG =====================
+// ===================== CAU HINH PHAN CUNG v2 (4 NGAN) =====================
 #define BUZZER_PIN       15
 #define SHARED_TRIG_PIN  16
 #define SHARED_SCK_PIN   5
+#define MUX_COM_PIN      34  // Doc chung 4 Switch + 4 ECHO + 4 HX711 DT qua CD74HC4067
 
-// IC 74HC595 dieu khien 4 LED bao trang thai (2 LED/ngan)
+// Chuoi 2 IC 74HC595: sr_led (8 LED) -> sr_mux (S0..S3 cua CD74HC4067)
 #define HC595_DS_PIN     2
 #define HC595_SHCP_PIN   12
 #define HC595_STCP_PIN   0
 
-// Nguong cam bien Pha 2 (Kiem tra vat the)
-const float WEIGHT_THRESHOLD_KG = 0.05;  // >= 50g coi la co vat nang
-const float DIST_THRESHOLD_CM   = 20.0;  // <= 20cm coi la co vat chan sieu am
-const float HX711_CAL_FACTOR    = 420.0; // He so chuan cho Load Cell 5kg tren Wokwi
+// Nguong cam bien & Timeout Pha 1
+const float WEIGHT_THRESHOLD_KG = 0.05;
+const float DIST_THRESHOLD_CM   = 20.0;
+const float HX711_CAL_FACTOR    = 420.0;
+const unsigned long SESSION_TIMEOUT_MS = 60000; // Tu dong huy sau 60s neu chua dong cua
 
 // Keypad 4x4
 const byte ROWS = 4;
@@ -34,26 +36,28 @@ byte colPins[COLS] = {25, 33, 32, 23};
 Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
 LiquidCrystal_I2C lcd(0x27, 20, 4);
 
-// ===================== CAU TRUC NGAN TU =====================
+// ===================== CAU TRUC 4 NGAN TU =====================
+const int NUM_COMPARTMENTS = 4;
+
 struct Compartment {
   int id;
   bool occupied;
-  String depositCode; // Ma don hang 6 so de gui do
-  String pickupPin;   // Ma PIN 6 so de nhan do
+  String pickupPin;
   int servoPin;
-  int switchPin;
-  int echoPin;
-  int hxDtPin;
   Servo servo;
   HX711 scale;
 };
 
-Compartment compartments[2] = {
-  // Ngan 1: Ban dau TRONG, san sang gui do voi ma 111111
-  {1, false, "111111", "", 18, 34, 35, 17, Servo(), HX711()},
-  // Ngan 2: Ban dau CO DO, san sang nhan do voi PIN 654321 (sw2=VN/39, echo2=VP/36)
-  {2, true, "222222", "654321", 19, 39, 36, 4, Servo(), HX711()}
+Compartment compartments[NUM_COMPARTMENTS] = {
+  {1, false, "",       18, Servo(), HX711()}, // Ngan 1: TRONG
+  {2, true,  "654321", 19, Servo(), HX711()}, // Ngan 2: CO DO (PIN 654321)
+  {3, false, "",       17, Servo(), HX711()}, // Ngan 3: TRONG
+  {4, true,  "888888", 4,  Servo(), HX711()}  // Ngan 4: CO DO (PIN 888888)
 };
+
+// Danh sach ma don hop le cho Gui do [A] va Tra do thue [C] (he thong tu chon ngan trong)
+const char* VALID_DEPOSIT_CODES[] = {"111111", "222222", "333333", "444444"};
+const char* VALID_RETURN_CODES[]  = {"555555", "777777"};
 
 // ===================== TRANG THAI HE THONG =====================
 enum SystemState {
@@ -65,7 +69,8 @@ enum SystemState {
 enum ActionMode {
   MODE_NONE,
   MODE_DEPOSIT,
-  MODE_PICKUP
+  MODE_PICKUP,
+  MODE_RETURN
 };
 
 SystemState currentState = STATE_IDLE;
@@ -73,40 +78,50 @@ ActionMode currentMode = MODE_NONE;
 String inputBuffer = "";
 int activeIdx = -1;
 bool doorWasOpened = false;
+unsigned long sessionStartTime = 0;
 unsigned long lastSensorRead = 0;
 unsigned long lastLedBlink = 0;
 bool blinkState = false;
 int errorLedIdx = -1;
+byte currentMuxChannel = 0;
 
-// ===================== DIEU KHIEN 4 LED QUA 74HC595 =====================
-// Bit 0: Ngan 1 Xanh | Bit 1: Ngan 1 Do | Bit 2: Ngan 2 Xanh | Bit 3: Ngan 2 Do
-void writeShiftRegister(byte pattern) {
-  digitalWrite(HC595_STCP_PIN, LOW);
-  shiftOut(HC595_DS_PIN, HC595_SHCP_PIN, MSBFIRST, pattern);
-  digitalWrite(HC595_STCP_PIN, HIGH);
-}
-
-void updateStatusLEDs() {
+// ===================== BUS 74HC595 + CD74HC4067 =====================
+byte buildLedMask() {
   byte mask = 0;
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < NUM_COMPARTMENTS; i++) {
     int greenBit = i * 2;
     int redBit = i * 2 + 1;
 
     if (errorLedIdx == i) {
-      // Nhay LED Do khi co loi cam bien
       if (blinkState) mask |= (1 << redBit);
     } else if (currentState == STATE_DOOR_OPEN && activeIdx == i) {
-      // Nhay LED Xanh khi ngan dang mo chot cho thao tac
       if (blinkState) mask |= (1 << greenBit);
     } else if (compartments[i].occupied) {
-      // Ngan dang CO DO -> Sang LED Do
       mask |= (1 << redBit);
     } else {
-      // Ngan dang TRONG -> Sang LED Xanh
       mask |= (1 << greenBit);
     }
   }
-  writeShiftRegister(mask);
+  return mask;
+}
+
+void pushBus(byte muxCh, byte ledMask) {
+  digitalWrite(HC595_STCP_PIN, LOW);
+  // Byte day vao truoc se chay sang IC thu 2 (sr_mux)
+  shiftOut(HC595_DS_PIN, HC595_SHCP_PIN, MSBFIRST, muxCh & 0x0F);
+  // Byte day vao sau nam o IC dau tien (sr_led)
+  shiftOut(HC595_DS_PIN, HC595_SHCP_PIN, MSBFIRST, ledMask);
+  digitalWrite(HC595_STCP_PIN, HIGH);
+}
+
+void selectMuxChannel(byte ch) {
+  currentMuxChannel = ch;
+  pushBus(currentMuxChannel, buildLedMask());
+  delayMicroseconds(50);
+}
+
+void updateStatusLEDs() {
+  pushBus(currentMuxChannel, buildLedMask());
 }
 
 // ===================== TIEN ICH AM THANH & LCD =====================
@@ -117,13 +132,13 @@ void beep(int freq, int durationMs) {
 }
 
 void beepSuccess() {
-  beep(1200, 100);
-  beep(1600, 150);
+  beep(1200, 90);
+  beep(1600, 140);
 }
 
 void beepError() {
-  beep(400, 200);
-  beep(300, 250);
+  beep(400, 180);
+  beep(300, 220);
 }
 
 void printLine(int row, const String& text) {
@@ -133,25 +148,28 @@ void printLine(int row, const String& text) {
   lcd.print(padded.substring(0, 20));
 }
 
-// ===================== DOC CAM BIEN =====================
-// Switch: LOW = Cua DONG (noi GND), HIGH = Cua MO (noi 3V3)
+// ===================== DOC CAM BIEN QUA MUX =====================
+// Kenh 0..3: Switch | Kenh 4..7: HC-SR04 ECHO | Kenh 8..11: HX711 DT
 bool isDoorOpen(int idx) {
-  return digitalRead(compartments[idx].switchPin) == HIGH;
+  selectMuxChannel(idx);
+  return digitalRead(MUX_COM_PIN) == HIGH;
 }
 
 float readDistanceCm(int idx) {
+  selectMuxChannel(4 + idx);
   digitalWrite(SHARED_TRIG_PIN, LOW);
   delayMicroseconds(2);
   digitalWrite(SHARED_TRIG_PIN, HIGH);
   delayMicroseconds(10);
   digitalWrite(SHARED_TRIG_PIN, LOW);
 
-  long duration = pulseIn(compartments[idx].echoPin, HIGH, 30000);
-  if (duration == 0) return 400.0; // Khong co vat can
+  long duration = pulseIn(MUX_COM_PIN, HIGH, 30000);
+  if (duration == 0) return 400.0;
   return duration / 58.0;
 }
 
 float readWeightKg(int idx) {
+  selectMuxChannel(8 + idx);
   if (!compartments[idx].scale.is_ready()) return 0.0;
   float kg = compartments[idx].scale.get_units(2);
   return (kg < 0) ? 0.0 : kg;
@@ -159,30 +177,69 @@ float readWeightKg(int idx) {
 
 // ===================== HIEN THI MAN HINH =====================
 void showIdleScreen() {
-  printLine(0, "CAMPUSHUB LOCKER v1");
-  String s1 = compartments[0].occupied ? "1:CO DO" : "1:TRONG";
-  String s2 = compartments[1].occupied ? "2:CO DO" : "2:TRONG";
-  printLine(1, s1 + "   " + s2);
-  printLine(2, "[A] Gui do [B] Nhan");
-  printLine(3, "Chon che do (A/B)...");
+  printLine(0, "CAMPUSHUB LOCKER v2");
+  String row1 = "";
+  for (int i = 0; i < NUM_COMPARTMENTS; i++) {
+    row1 += String(i + 1) + (compartments[i].occupied ? ":DO " : ":OK ");
+  }
+  printLine(1, row1);
+  printLine(2, "[A]Gui [B]Nhan [C]Tra");
+  printLine(3, "[D] Kiem tra 4 ngan");
 }
 
 void showInputScreen() {
-  printLine(0, currentMode == MODE_DEPOSIT ? "CHE DO: GUI DO" : "CHE DO: NHAN DO");
+  String title = "CHE DO: GUI DO";
+  if (currentMode == MODE_PICKUP) title = "CHE DO: NHAN DO";
+  if (currentMode == MODE_RETURN) title = "CHE DO: TRA DO THUE";
+  printLine(0, title);
   printLine(1, "Nhap ma 6 so + [#]:");
   printLine(2, "> " + inputBuffer);
   printLine(3, "[*] Huy   [#] OK");
 }
 
 void lockCompartment(int idx) {
-  compartments[idx].servo.write(0); // 0 do = Khoa chot
+  compartments[idx].servo.write(0);
 }
 
 void unlockCompartment(int idx) {
-  compartments[idx].servo.write(90); // 90 do = Mo chot
+  compartments[idx].servo.write(90);
 }
 
-// ===================== XU LY PHA 1: XAC THUC =====================
+bool isCodeInList(const String& code, const char* list[], int count) {
+  for (int i = 0; i < count; i++) {
+    if (code == list[i]) return true;
+  }
+  return false;
+}
+
+int findFirstEmptyCompartment() {
+  for (int i = 0; i < NUM_COMPARTMENTS; i++) {
+    if (!compartments[i].occupied) return i;
+  }
+  return -1;
+}
+
+// ===================== CHUC NANG D: CHAN DOAN 4 NGAN =====================
+void showDiagnosticScreen() {
+  beep(1400, 60);
+  for (int i = 0; i < NUM_COMPARTMENTS; i++) {
+    float w = readWeightKg(i);
+    float d = readDistanceCm(i);
+    bool open = isDoorOpen(i);
+    printLine(0, "KIEM TRA NGAN " + String(i + 1) + "/4");
+    printLine(1, String("Trang thai: ") + (compartments[i].occupied ? "CO DO" : "TRONG"));
+    char buf[21];
+    snprintf(buf, sizeof(buf), "W:%.2fkg KC:%.0fcm", w, d);
+    printLine(2, String(buf));
+    printLine(3, String("Cua: ") + (open ? "MO" : "DONG") + " (Cho 2s)");
+    Serial.printf("[DIAG Ngan %d] Occupied=%d Door=%s W=%.2fkg D=%.1fcm\n",
+                  i + 1, compartments[i].occupied, open ? "OPEN" : "CLOSED", w, d);
+    delay(1500);
+  }
+  showIdleScreen();
+}
+
+// ===================== XU LY PHA 1: XAC THUC & TU PHAN BO =====================
 void handleVerifyCode() {
   if (inputBuffer.length() != 6) {
     beepError();
@@ -193,14 +250,36 @@ void handleVerifyCode() {
   }
 
   int foundIdx = -1;
-  for (int i = 0; i < 2; i++) {
-    if (currentMode == MODE_DEPOSIT && !compartments[i].occupied && inputBuffer == compartments[i].depositCode) {
-      foundIdx = i;
-      break;
+  if (currentMode == MODE_DEPOSIT) {
+    if (isCodeInList(inputBuffer, VALID_DEPOSIT_CODES, 4)) {
+      foundIdx = findFirstEmptyCompartment();
+      if (foundIdx == -1) {
+        beepError();
+        printLine(2, "Tu da day het ngan!");
+        delay(1500);
+        currentState = STATE_IDLE;
+        showIdleScreen();
+        return;
+      }
     }
-    if (currentMode == MODE_PICKUP && compartments[i].occupied && inputBuffer == compartments[i].pickupPin) {
-      foundIdx = i;
-      break;
+  } else if (currentMode == MODE_RETURN) {
+    if (isCodeInList(inputBuffer, VALID_RETURN_CODES, 2)) {
+      foundIdx = findFirstEmptyCompartment();
+      if (foundIdx == -1) {
+        beepError();
+        printLine(2, "Tu da day het ngan!");
+        delay(1500);
+        currentState = STATE_IDLE;
+        showIdleScreen();
+        return;
+      }
+    }
+  } else if (currentMode == MODE_PICKUP) {
+    for (int i = 0; i < NUM_COMPARTMENTS; i++) {
+      if (compartments[i].occupied && inputBuffer == compartments[i].pickupPin) {
+        foundIdx = i;
+        break;
+      }
     }
   }
 
@@ -209,53 +288,61 @@ void handleVerifyCode() {
     printLine(2, "Ma khong hop le!");
     printLine(3, "Thu lai hoac bam [*]");
     inputBuffer = "";
-    delay(1500);
+    delay(1400);
     showInputScreen();
     return;
   }
 
-  // Xac thuc thanh cong -> Pha 1: Mo chot ngan tu
   activeIdx = foundIdx;
   doorWasOpened = isDoorOpen(activeIdx);
+  sessionStartTime = millis();
   unlockCompartment(activeIdx);
   beepSuccess();
   currentState = STATE_DOOR_OPEN;
-  Serial.printf("[PHA 1] Mo chot Ngan %d (Mode: %s)\n",
-                compartments[activeIdx].id,
-                currentMode == MODE_DEPOSIT ? "GUI DO" : "NHAN DO");
+  updateStatusLEDs();
+  Serial.printf("[PHA 1] Tu cap Ngan %d (Mode=%d)\n", compartments[activeIdx].id, currentMode);
 }
 
 // ===================== XU LY PHA 2: CAM BIEN & DONG CUA =====================
+void abortSession(const String& reason) {
+  lockCompartment(activeIdx);
+  beepError();
+  printLine(3, reason);
+  Serial.printf("[HUY PHIEN] Ngan %d: %s\n", compartments[activeIdx].id, reason.c_str());
+  delay(1500);
+  currentState = STATE_IDLE;
+  currentMode = MODE_NONE;
+  activeIdx = -1;
+  showIdleScreen();
+  updateStatusLEDs();
+}
+
 void handleDoorOpenState(char key) {
-  // Cho phep huy phien bang phim [*] neu chua hoan tat
   if (key == '*') {
-    lockCompartment(activeIdx);
-    beep(800, 100);
-    printLine(3, "Da huy phien!");
-    Serial.printf("[HUY] Ngan %d quay ve IDLE\n", compartments[activeIdx].id);
-    delay(1200);
-    currentState = STATE_IDLE;
-    currentMode = MODE_NONE;
-    activeIdx = -1;
-    showIdleScreen();
+    abortSession("Da huy phien!");
     return;
   }
 
   unsigned long now = millis();
-  if (now - lastSensorRead < 300) return;
+  unsigned long elapsed = now - sessionStartTime;
+  if (elapsed >= SESSION_TIMEOUT_MS) {
+    abortSession("Het gio (60s)!");
+    return;
+  }
+
+  if (now - lastSensorRead < 350) return;
   lastSensorRead = now;
 
   bool doorOpen = isDoorOpen(activeIdx);
-  if (doorOpen) {
-    doorWasOpened = true;
-  }
+  if (doorOpen) doorWasOpened = true;
 
   float weightKg = readWeightKg(activeIdx);
   float distCm = readDistanceCm(activeIdx);
   bool hasWeight = (weightKg >= WEIGHT_THRESHOLD_KG);
   bool hasDist = (distCm <= DIST_THRESHOLD_CM);
+  int remainSec = (SESSION_TIMEOUT_MS - elapsed) / 1000;
 
-  printLine(0, "NGAN " + String(compartments[activeIdx].id) + ": MO CHOT");
+  printLine(0, "NGAN " + String(compartments[activeIdx].id) + " MO (" + String(remainSec) + "s)");
   printLine(1, String("Cua: ") + (doorOpen ? "DANG MO" : "DA DONG"));
   char sensorBuf[21];
   snprintf(sensorBuf, sizeof(sensorBuf), "W:%.2fkg KC:%.0fcm", weightKg, distCm);
@@ -266,49 +353,42 @@ void handleDoorOpenState(char key) {
     return;
   }
 
-  // Nguoi dung da mo cua va gio da gat cong tac dong cua -> Kiem tra Pha 2
   if (doorWasOpened && !doorOpen) {
-    if (currentMode == MODE_DEPOSIT) {
+    if (currentMode == MODE_DEPOSIT || currentMode == MODE_RETURN) {
       if (hasWeight && hasDist) {
-        // Hop le: Ca can va sieu am deu phat hien co vat
         lockCompartment(activeIdx);
         compartments[activeIdx].occupied = true;
         compartments[activeIdx].pickupPin = String(random(100000, 999999));
         beepSuccess();
 
-        printLine(0, "GUI DO THANH CONG!");
+        printLine(0, currentMode == MODE_RETURN ? "TRA DO THANH CONG!" : "GUI DO THANH CONG!");
         printLine(1, "Ngan " + String(compartments[activeIdx].id) + " da khoa");
         printLine(2, "PIN nhan: " + compartments[activeIdx].pickupPin);
         printLine(3, "Bam phim bat ky...");
-        Serial.printf("[PHA 2 OK] Gui do Ngan %d xong! PIN nhan: %s\n",
-                      compartments[activeIdx].id,
-                      compartments[activeIdx].pickupPin.c_str());
+        Serial.printf("[PHA 2 OK] Ngan %d da khoa! PIN moi: %s\n",
+                      compartments[activeIdx].id, compartments[activeIdx].pickupPin.c_str());
 
+        updateStatusLEDs();
         while (keypad.getKey() == NO_KEY) { delay(50); }
         currentState = STATE_IDLE;
         currentMode = MODE_NONE;
         activeIdx = -1;
         showIdleScreen();
+        updateStatusLEDs();
       } else {
-        // Loi cam bien: Chua bo do hoac chi dat lech 1 cam bien
         beepError();
-        if (!hasWeight && !hasDist) {
-          printLine(3, "LOI: Ngan dang trong!");
-        } else if (!hasWeight) {
-          printLine(3, "LOI: Can = 0kg!");
-        } else {
-          printLine(3, "LOI: Sieu am > 20cm!");
-        }
-        Serial.printf("[PHA 2 FAIL] Gui do that bai (W=%.2fkg, D=%.1fcm)\n", weightKg, distCm);
+        if (!hasWeight && !hasDist) printLine(3, "LOI: Ngan dang trong!");
+        else if (!hasWeight) printLine(3, "LOI: Can = 0kg!");
+        else printLine(3, "LOI: Sieu am > 20cm!");
+        Serial.printf("[PHA 2 FAIL] Ngan %d (W=%.2fkg, D=%.1fcm)\n",
+                      compartments[activeIdx].id, weightKg, distCm);
         errorLedIdx = activeIdx;
-        for (int b = 0; b < 4; b++) { blinkState = !blinkState; updateStatusLEDs(); delay(200); }
+        for (int b = 0; b < 4; b++) { blinkState = !blinkState; updateStatusLEDs(); delay(180); }
         errorLedIdx = -1;
-        doorWasOpened = false; // Yeu cau mo lai cua de bo do vao
-        delay(500);
+        doorWasOpened = false;
       }
     } else if (currentMode == MODE_PICKUP) {
       if (!hasWeight && !hasDist) {
-        // Hop le: Ca 2 cam bien deu xac nhan ngan da trong
         lockCompartment(activeIdx);
         compartments[activeIdx].occupied = false;
         compartments[activeIdx].pickupPin = "";
@@ -320,21 +400,22 @@ void handleDoorOpenState(char key) {
         printLine(3, "");
         Serial.printf("[PHA 2 OK] Nhan do Ngan %d xong!\n", compartments[activeIdx].id);
 
+        updateStatusLEDs();
         delay(2000);
         currentState = STATE_IDLE;
         currentMode = MODE_NONE;
         activeIdx = -1;
         showIdleScreen();
+        updateStatusLEDs();
       } else {
-        // Loi cam bien: Van con do trong ngan
         beepError();
         printLine(3, "LOI: Hay lay het do!");
-        Serial.printf("[PHA 2 FAIL] Con vat trong ngan (W=%.2fkg, D=%.1fcm)\n", weightKg, distCm);
+        Serial.printf("[PHA 2 FAIL] Con vat Ngan %d (W=%.2fkg, D=%.1fcm)\n",
+                      compartments[activeIdx].id, weightKg, distCm);
         errorLedIdx = activeIdx;
-        for (int b = 0; b < 4; b++) { blinkState = !blinkState; updateStatusLEDs(); delay(200); }
+        for (int b = 0; b < 4; b++) { blinkState = !blinkState; updateStatusLEDs(); delay(180); }
         errorLedIdx = -1;
-        doorWasOpened = false; // Yeu cau mo lai cua de lay do
-        delay(500);
+        doorWasOpened = false;
       }
     }
   } else {
@@ -350,6 +431,7 @@ void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(SHARED_TRIG_PIN, OUTPUT);
   digitalWrite(SHARED_TRIG_PIN, LOW);
+  pinMode(MUX_COM_PIN, INPUT);
 
   pinMode(HC595_DS_PIN, OUTPUT);
   pinMode(HC595_SHCP_PIN, OUTPUT);
@@ -357,23 +439,22 @@ void setup() {
 
   lcd.init();
   lcd.backlight();
-  printLine(0, "Khoi dong he thong..");
+  printLine(0, "Khoi dong 4 ngan...");
 
-  for (int i = 0; i < 2; i++) {
-    pinMode(compartments[i].switchPin, INPUT);
-    pinMode(compartments[i].echoPin, INPUT);
-
+  for (int i = 0; i < NUM_COMPARTMENTS; i++) {
     compartments[i].servo.attach(compartments[i].servoPin);
     lockCompartment(i);
 
-    compartments[i].scale.begin(compartments[i].hxDtPin, SHARED_SCK_PIN);
+    selectMuxChannel(8 + i);
+    compartments[i].scale.begin(MUX_COM_PIN, SHARED_SCK_PIN);
     compartments[i].scale.set_scale(HX711_CAL_FACTOR);
     compartments[i].scale.tare();
   }
 
-  Serial.println("=== CampusHub Smart Locker (Hardware Sim) ===");
-  Serial.println("Ngan 1 (TRONG) - Ma gui do: 111111");
-  Serial.println("Ngan 2 (CO DO) - PIN nhan do: 654321");
+  Serial.println("=== CampusHub Smart Locker v2 (4 Ngan) ===");
+  Serial.println("Gui do [A]: 111111 / 222222 / 333333 / 444444");
+  Serial.println("Tra do [C]: 555555 / 777777");
+  Serial.println("Nhan do [B]: Ngan 2 = 654321 | Ngan 4 = 888888");
 
   showIdleScreen();
   updateStatusLEDs();
@@ -402,6 +483,14 @@ void loop() {
       currentState = STATE_INPUT_CODE;
       inputBuffer = "";
       showInputScreen();
+    } else if (key == 'C') {
+      beep(1000, 60);
+      currentMode = MODE_RETURN;
+      currentState = STATE_INPUT_CODE;
+      inputBuffer = "";
+      showInputScreen();
+    } else if (key == 'D') {
+      showDiagnosticScreen();
     }
   } else if (currentState == STATE_INPUT_CODE) {
     if (key != NO_KEY) {
