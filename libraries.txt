@@ -1,4 +1,3 @@
-HX711 Arduino@0.7.5
-LiquidCrystal_I2C@1.1.2
-Keypad@3.1.1
-ESP32Servo@3.0.5
+HX711
+LiquidCrystal I2C
+ESP32Servo

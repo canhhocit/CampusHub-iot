@@ -1,23 +1,50 @@
-# Mô phỏng Phần cứng Smart Locker CampusHub (v2: 4 Ngăn - Wokwi)
+# Mô phỏng Phần cứng Smart Locker CampusHub (v3: 5 Ngăn - Wokwi)
 
-Dự án mô phỏng độc lập phần cứng điều khiển tủ đồ thông minh **4 ngăn** theo quy trình **2 pha** của CampusHub, kết hợp **cả cân trọng lượng (HX711)**, **cảm biến siêu âm (HC-SR04)** và **8 LED báo trạng thái**.
+Dự án mô phỏng độc lập phần cứng điều khiển tủ đồ thông minh **5 ngăn** theo quy trình **2 pha** của CampusHub trên trình giả lập **Wokwi**.
 
 * **Tag `v1.0.0`:** Phiên bản 2 ngăn cơ bản.
-* **Tag `v2.0.0` (hiện tại):** Nâng cấp 4 ngăn thông minh với bus mở rộng `2x 74HC595` + `CD74HC4067` (16-channel MUX), tự động phân bổ ngăn trống, thêm chế độ Trả đồ thuê (`[C]`), chẩn đoán 4 ngăn (`[D]`) và timeout 60 giây.
+* **Tag `v2.0.0`:** Phiên bản 4 ngăn (`74HC595` + `CD74HC4067` + `HX711` + `HC-SR04`).
+* **Bản `v3` (hiện tại - 5 ngăn):** Thiết kế tối ưu, dễ thao tác và đọc cân chính xác:
+  * **Nối trực tiếp 5 cân `HX711 DT`** vào ESP32 (`GPIO 34, 35, 36, 39, 13`) + dùng `wait_ready_timeout()`, khắc phục triệt để lỗi cân hiện `0.00 kg`.
+  * **Bỏ cảm biến siêu âm `HC-SR04`** để thao tác giả lập gọn hơn: mỗi ngăn chỉ cần gạt công tắc cửa và kéo thanh trượt cân.
+  * **Mở rộng ngõ ra/vào bằng 3 IC số:** `2x 74HC595` (điều khiển 10 LED cho 5 ngăn + 4 hàng Keypad) và `1x 74HC165` (đọc 5 công tắc cửa).
+  * **Kịch bản đơn giản:** Chọn trực tiếp ngăn `1–5` hoặc bấm `0` để tự chọn ngăn trống; mã PIN nhận đồ rút gọn còn **4 số** (`2222` cho Ngăn 2, `4444` cho Ngăn 4).
 
 ## 1. Cách đưa lên Wokwi chạy ngay
 1. Mở [wokwi.com](https://wokwi.com) → chọn **New Project** → **ESP32**.
-2. Copy nội dung `sketch.ino` và `diagram.json` dán vào các tab tương ứng trên Wokwi.
-3. Vào **Library Manager** → bấm `+` → tìm và thêm miễn phí 4 thư viện:
+2. Copy nội dung [sketch.ino](file:///c:/personal/nh%C3%BAng/campushub-locker-sim/sketch.ino) và [diagram.json](file:///c:/personal/nh%C3%BAng/campushub-locker-sim/diagram.json) dán vào các tab tương ứng trên Wokwi.
+3. Vào **Library Manager** → bấm `+` → thêm **3 thư viện**:
    * `HX711 Arduino Library` (hoặc `HX711`)
    * `LiquidCrystal I2C`
-   * `Keypad`
    * `ESP32Servo`
-4. Giữ 4 thanh trượt **HX711** ở `0 kg` khi bấm **Play** để ESP32 tự trừ bì (`tare()`).
+4. Giữ 5 thanh trượt **HX711** ở `0 kg` khi bấm **Play** để ESP32 tự trừ bì (`tare()`).
 
-## 2. Dữ liệu mặc định (Mock)
-* **Ngăn 1 & Ngăn 3:** Đang **TRỐNG** (LED Xanh sáng).
-* **Ngăn 2 & Ngăn 4:** Đang **CÓ ĐỒ** (LED Đỏ sáng) — PIN nhận đồ: Ngăn 2 = **`654321`**, Ngăn 4 = **`888888`**.
-* **Mã đơn Gửi đồ (`[A]`):** `111111`, `222222`, `333333`, `444444` *(hệ thống tự chọn ngăn trống đầu tiên)*.
-* **Mã đơn Trả đồ thuê (`[C]`):** `555555`, `777777` *(tự chọn ngăn trống đầu tiên)*.
-* **Phím `[D]`:** Quét nhanh tình trạng cân, siêu âm và cửa của cả 4 ngăn.
+## 2. Sơ đồ luồng hoạt động lý tưởng (Ideal Flow)
+
+```mermaid
+flowchart TD
+    A["Chờ lệnh tại màn hình chính (IDLE)"] --> B{"Chọn chế độ"}
+    B -->|"[A] Gửi / [C] Trả"| C["Chọn ngăn 1-5 hoặc 0 (Tự động)"]
+    B -->|"[B] Nhận đồ"| D["Nhập PIN 4 số + #"]
+    C --> E["Pha 1: Mở chốt Servo (90°) + Nháy LED Xanh + Đếm 60s"]
+    D -->|"PIN đúng"| E
+    D -->|"PIN sai"| A
+
+    E --> F{"Kiểm tra trạng thái cửa & thời gian"}
+    F -->|"Bấm * (Hủy)"| G["Khóa chốt (0°) + Hủy phiên"]
+    F -->|"Hết 60s & Cửa vẫn MỞ"| H["Còi + LED Đỏ nháy cảnh báo: ĐÓNG CỬA!"]
+    H -->|"Người dùng đóng cửa"| G
+    F -->|"Hết 60s & Cửa đã ĐÓNG"| G
+    G --> A
+
+    F -->|"Người dùng Mở -> Đóng cửa"| I{"Pha 2: Kiểm tra cân HX711"}
+    I -->|"Gửi/Trả: W >= 0.05 kg"| J["Khóa chốt (0°) + Sinh PIN 4 số + LED Đỏ"]
+    I -->|"Nhận: W < 0.05 kg"| K["Khóa chốt (0°) + Trống ngăn + LED Xanh"]
+    I -->|"Cân không hợp lệ"| L["Báo lỗi + Nháy LED Đỏ + Giữ chốt mở"]
+    L --> F
+    J --> A
+    K --> A
+```
+
+## 3. Tài liệu hướng dẫn chi tiết
+Xem hướng dẫn từng bước và sơ đồ luồng hiện tại tại [huong-dan-mo-phong-smart-locker-5-tu.md](file:///c:/personal/nh%C3%BAng/campushub-locker-sim/docs/huong-dan-mo-phong-smart-locker-5-tu.md).
