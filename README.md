@@ -10,7 +10,18 @@ Dự án mô phỏng độc lập phần cứng điều khiển tủ đồ thôn
   * **Mở rộng ngõ ra/vào bằng 3 IC số:** `2x 74HC595` (điều khiển 10 LED cho 5 ngăn + 4 hàng Keypad) và `1x 74HC165` (đọc 5 công tắc cửa).
   * **Kịch bản đơn giản:** Chọn trực tiếp ngăn `1–5` hoặc bấm `0` để tự chọn ngăn trống; mã PIN nhận đồ rút gọn còn **4 số** (`2222` cho Ngăn 2, `4444` cho Ngăn 4).
 
-## 1. Cách đưa lên Wokwi chạy ngay
+## 1. Cách chạy mô phỏng
+
+### Cách A: Chạy trực tiếp trên VS Code (PlatformIO + Wokwi for VS Code) — *Khuyên dùng*
+1. Mở thư mục `campushub-locker-sim` trong **VS Code** (đã cài extension **PlatformIO IDE** và **Wokwi Simulator**).
+2. Chạy build firmware (hoặc bấm nút **Build** trên thanh trạng thái PlatformIO):
+   ```bash
+   pio run
+   ```
+   *(Lệnh này sẽ tạo `.pio/build/esp32dev/firmware.bin` và `firmware.elf` theo cấu hình [platformio.ini](file:///c:/personal/nh%C3%BAng/campushub-locker-sim/platformio.ini)).*
+3. Mở file [diagram.json](file:///c:/personal/nh%C3%BAng/campushub-locker-sim/diagram.json) → bấm nút **Start Simulation (Play)** của Wokwi ngay trong VS Code (Wokwi tự đọc [wokwi.toml](file:///c:/personal/nh%C3%BAng/campushub-locker-sim/wokwi.toml)).
+
+### Cách B: Chạy trên web Wokwi.com
 1. Mở [wokwi.com](https://wokwi.com) → chọn **New Project** → **ESP32**.
 2. Copy nội dung [sketch.ino](file:///c:/personal/nh%C3%BAng/campushub-locker-sim/sketch.ino) và [diagram.json](file:///c:/personal/nh%C3%BAng/campushub-locker-sim/diagram.json) dán vào các tab tương ứng trên Wokwi.
 3. Vào **Library Manager** → bấm `+` → thêm **3 thư viện**:
