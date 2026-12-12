@@ -1,3 +1,4 @@
 HX711
 LiquidCrystal I2C
 ESP32Servo
+ArduinoJson
